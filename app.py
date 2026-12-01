@@ -1,17 +1,23 @@
 
 import hashlib
 import hmac
+import re
 import time
-from datetime import datetime, timezone
 
 import requests
 import streamlit as st
 
 
-# =========================================================
+# ============================================================
+# 醫療器材法規符合性輔助系統
 # Medical Device Regulatory Compliance Assistance System
-# Version: 0.2 - Login and Role-Based Access Control
-# =========================================================
+# Version 0.2.1 - Login + RBAC + Audit Log
+# ============================================================
+
+SYSTEM_VERSION = "0.2.1"
+SESSION_TIMEOUT = 30 * 60
+MAX_LOGIN_ATTEMPTS = 5
+LOCKOUT_SECONDS = 5 * 60
 
 st.set_page_config(
     page_title="醫療器材法規符合性輔助系統",
@@ -19,10 +25,10 @@ st.set_page_config(
     layout="wide",
 )
 
-SYSTEM_VERSION = "0.2.0"
-SESSION_SECONDS = 30 * 60
-MAX_LOGIN_FAILURES = 5
-LOCK_SECONDS = 5 * 60
+
+# ============================================================
+# 1. Roles and page permissions
+# ============================================================
 
 ROLE_NAMES = {
     "system_admin": "系統管理員",
@@ -61,20 +67,20 @@ ROLE_PAGES = {
 }
 
 PAGE_DESCRIPTIONS = {
-    "Dashboard": "系統狀態與角色資訊",
-    "Product Case": "醫療器材產品案件建立與管理",
-    "Regulatory Search": "法規來源查詢",
-    "Preliminary Analysis": "法規初步適用性分析",
-    "Human Review": "人工覆核與決策紀錄",
+    "Dashboard": "系統首頁及角色資訊",
+    "Product Case": "產品案件建立與管理",
+    "Regulatory Search": "法規資料查詢",
+    "Preliminary Analysis": "初步法規適用性分析",
+    "Human Review": "法規人工覆核",
     "Knowledge Base": "法規知識庫管理",
-    "User Management": "帳號與角色管理",
+    "User Management": "帳號及權限管理",
     "Audit Log": "系統稽核紀錄",
 }
 
 
-# =========================================================
-# Secrets and Supabase REST API
-# =========================================================
+# ============================================================
+# 2. Load Supabase Secrets
+# ============================================================
 
 try:
     SUPABASE_URL = str(
@@ -93,48 +99,99 @@ try:
 
 except Exception:
     st.error(
-        "無法讀取 Supabase 設定。"
+        "Supabase 設定錯誤。"
         "請檢查 Streamlit Secrets。"
     )
     st.stop()
 
 
-def api_request(method, table, params=None, payload=None):
-    allowed_tables = {"app_users", "audit_logs"}
+# ============================================================
+# 3. Supabase REST client
+# ============================================================
+
+class DatabaseError(Exception):
+    pass
+
+
+def database_request(
+    method,
+    table,
+    params=None,
+    payload=None,
+):
+    allowed_tables = {
+        "app_users",
+        "audit_logs",
+    }
+
+    allowed_methods = {"GET", "POST"}
 
     if table not in allowed_tables:
-        raise ValueError("Table not allowed")
+        raise DatabaseError("Table not allowed")
 
-    url = f"{SUPABASE_URL}/rest/v1/{table}"
+    if method not in allowed_methods:
+        raise DatabaseError("Method not allowed")
+
+    url = (
+        f"{SUPABASE_URL}/rest/v1/{table}"
+    )
 
     headers = {
         "apikey": SUPABASE_SECRET_KEY,
-        "Accept": "application/json",
         "Content-Type": "application/json",
+        "Accept": "application/json",
     }
 
     if method == "POST":
-        headers["Prefer"] = "return=minimal"
+        headers["Prefer"] = "return=representation"
 
-    response = requests.request(
-        method,
-        url,
-        headers=headers,
-        params=params,
-        json=payload,
-        timeout=15,
-    )
+    try:
+        response = requests.request(
+            method=method,
+            url=url,
+            headers=headers,
+            params=params,
+            json=payload,
+            timeout=15,
+        )
+    except requests.RequestException:
+        raise DatabaseError(
+            "NETWORK_ERROR: 無法連線至 Supabase"
+        )
 
-    response.raise_for_status()
+    if not response.ok:
+        error_code = "UNKNOWN"
 
-    if response.content:
+        try:
+            body = response.json()
+            error_code = str(
+                body.get("code", "UNKNOWN")
+            )
+        except ValueError:
+            pass
+
+        raise DatabaseError(
+            f"HTTP {response.status_code}"
+            f" / Code: {error_code}"
+        )
+
+    if not response.content:
+        return None
+
+    try:
         return response.json()
+    except ValueError:
+        raise DatabaseError(
+            "Supabase returned invalid JSON"
+        )
 
-    return None
 
+# ============================================================
+# 4. User queries
+# ============================================================
 
 def get_user_by_username(username):
-    rows = api_request(
+    result = database_request(
         "GET",
         "app_users",
         params={
@@ -148,11 +205,14 @@ def get_user_by_username(username):
         },
     )
 
-    return rows[0] if rows else None
+    if result:
+        return result[0]
+
+    return None
 
 
 def get_user_by_id(user_id):
-    rows = api_request(
+    result = database_request(
         "GET",
         "app_users",
         params={
@@ -164,86 +224,151 @@ def get_user_by_id(user_id):
         },
     )
 
-    return rows[0] if rows else None
+    if result:
+        return result[0]
+
+    return None
 
 
-def write_audit(action, actor_id=None, details=None):
+# ============================================================
+# 5. Audit Log
+# ============================================================
+
+def write_audit(
+    action,
+    actor_id=None,
+    details=None,
+):
+    """
+    Insert one audit event and verify that
+    Supabase actually returned the saved row.
+
+    Raises DatabaseError on failure.
+    """
+
     payload = {
-        "actor_id": actor_id,
         "action": action,
+        "actor_id": actor_id,
         "details": details or {},
         "system_version": SYSTEM_VERSION,
     }
 
-    try:
-        api_request(
-            "POST",
-            "audit_logs",
-            payload=payload,
+    result = database_request(
+        "POST",
+        "audit_logs",
+        payload=payload,
+    )
+
+    if (
+        not isinstance(result, list)
+        or len(result) != 1
+        or not result[0].get("event_id")
+    ):
+        raise DatabaseError(
+            "AUDIT_WRITE_NOT_CONFIRMED"
         )
-        return True
-    except requests.RequestException:
-        return False
+
+    return result[0]["event_id"]
 
 
-# =========================================================
-# Password verification
-# =========================================================
+# ============================================================
+# 6. Password verification
+# ============================================================
 
 def verify_password(password, user):
     try:
-        salt = bytes.fromhex(user["password_salt"])
-        expected = bytes.fromhex(user["password_hash"])
-        iterations = int(user["password_iterations"])
+        salt = bytes.fromhex(
+            user["password_salt"]
+        )
 
-        if iterations < 100000:
+        expected_hash = bytes.fromhex(
+            user["password_hash"]
+        )
+
+        iterations = int(
+            user["password_iterations"]
+        )
+
+        if not 100000 <= iterations <= 2000000:
             return False
 
-        actual = hashlib.pbkdf2_hmac(
+        computed_hash = hashlib.pbkdf2_hmac(
             "sha256",
             password.encode("utf-8"),
             salt,
             iterations,
         )
 
-        return hmac.compare_digest(actual, expected)
+        return hmac.compare_digest(
+            computed_hash,
+            expected_hash,
+        )
 
-    except (ValueError, TypeError, KeyError):
+    except (KeyError, ValueError, TypeError):
         return False
 
 
-# =========================================================
-# Session and login protection
-# =========================================================
+# ============================================================
+# 7. Initialize Streamlit Session
+# ============================================================
 
-if "auth_user_id" not in st.session_state:
-    st.session_state.auth_user_id = None
+SESSION_DEFAULTS = {
+    "user_id": None,
+    "login_time": 0,
+    "failed_attempts": 0,
+    "locked_until": 0,
+    "last_event": "",
+}
 
-if "auth_started" not in st.session_state:
-    st.session_state.auth_started = 0
-
-if "login_failures" not in st.session_state:
-    st.session_state.login_failures = 0
-
-if "locked_until" not in st.session_state:
-    st.session_state.locked_until = 0
-
-
-def clear_auth():
-    st.session_state.auth_user_id = None
-    st.session_state.auth_started = 0
+for key, value in SESSION_DEFAULTS.items():
+    if key not in st.session_state:
+        st.session_state[key] = value
 
 
-def login(username, password):
+def clear_session():
+    st.session_state.user_id = None
+    st.session_state.login_time = 0
+
+
+def session_expired():
+    if not st.session_state.user_id:
+        return False
+
+    elapsed = (
+        time.time()
+        - st.session_state.login_time
+    )
+
+    return elapsed >= SESSION_TIMEOUT
+
+
+# ============================================================
+# 8. Login
+# ============================================================
+
+def login_user(username, password):
     now = time.time()
 
     if now < st.session_state.locked_until:
-        return False, "登入嘗試過多，請稍後再試。"
+        remaining = int(
+            st.session_state.locked_until - now
+        )
+        return (
+            False,
+            f"登入次數過多，請於 {remaining} 秒後重試。",
+        )
 
     username = username.strip()
 
-    if not username or not password:
-        return False, "請輸入帳號與密碼。"
+    # Keep username filters simple and predictable.
+    if not re.fullmatch(
+        r"[A-Za-z0-9_.-]{1,64}",
+        username,
+    ):
+        return False, "帳號或密碼錯誤。"
+
+    if not password:
+        return False, "請輸入密碼。"
 
     user = get_user_by_username(username)
 
@@ -255,53 +380,103 @@ def login(username, password):
     )
 
     if not authenticated:
-        st.session_state.login_failures += 1
-
+        # Do not include the password in audit details.
         write_audit(
-            "LOGIN_FAILED",
-            details={"username": username},
+            action="LOGIN_FAILED",
+            details={
+                "username": username,
+                "reason": "INVALID_CREDENTIALS",
+            },
         )
 
+        st.session_state.failed_attempts += 1
+
         if (
-            st.session_state.login_failures
-            >= MAX_LOGIN_FAILURES
+            st.session_state.failed_attempts
+            >= MAX_LOGIN_ATTEMPTS
         ):
             st.session_state.locked_until = (
-                time.time() + LOCK_SECONDS
+                time.time() + LOCKOUT_SECONDS
             )
-            st.session_state.login_failures = 0
+            st.session_state.failed_attempts = 0
 
         return False, "帳號或密碼錯誤，或帳號已停用。"
 
-    st.session_state.auth_user_id = user["user_id"]
-    st.session_state.auth_started = time.time()
-    st.session_state.login_failures = 0
-    st.session_state.locked_until = 0
-
+    # Require the successful login event to be saved
+    # before granting an authenticated session.
     write_audit(
-        "LOGIN_SUCCESS",
+        action="LOGIN_SUCCESS",
         actor_id=user["user_id"],
-        details={"username": user["username"]},
+        details={
+            "username": user["username"],
+            "role": user["role"],
+        },
     )
 
-    return True, "登入成功"
+    st.session_state.user_id = user["user_id"]
+    st.session_state.login_time = time.time()
+    st.session_state.failed_attempts = 0
+    st.session_state.locked_until = 0
+
+    return True, "登入成功。"
 
 
-def current_user():
-    user_id = st.session_state.auth_user_id
+# ============================================================
+# 9. Logout
+# ============================================================
 
-    if not user_id:
+def logout_user():
+    user_id = st.session_state.user_id
+
+    error = None
+
+    if user_id:
+        try:
+            write_audit(
+                action="LOGOUT",
+                actor_id=user_id,
+            )
+        except DatabaseError as exc:
+            error = str(exc)
+
+    # Always end the local session on logout,
+    # even when the database is unavailable.
+    clear_session()
+
+    if error:
+        st.session_state.last_event = (
+            "登出完成，但稽核紀錄儲存失敗："
+            + error
+        )
+    else:
+        st.session_state.last_event = ""
+
+    st.rerun()
+
+
+# ============================================================
+# 10. Current user and RBAC
+# ============================================================
+
+def get_current_user():
+    user_id = st.session_state.user_id
+
+    if user_id is None:
         return None
 
-    if (
-        time.time() - st.session_state.auth_started
-        > SESSION_SECONDS
-    ):
-        write_audit(
-            "SESSION_EXPIRED",
-            actor_id=user_id,
-        )
-        clear_auth()
+    if session_expired():
+        try:
+            write_audit(
+                action="SESSION_EXPIRED",
+                actor_id=user_id,
+            )
+        except DatabaseError:
+            st.session_state.last_event = (
+                "工作階段已逾時，"
+                "但逾時事件未能寫入稽核紀錄。"
+            )
+
+        clear_session()
         return None
 
     user = get_user_by_id(user_id)
@@ -311,46 +486,59 @@ def current_user():
         or user.get("is_active") is not True
         or user.get("role") not in ROLE_PAGES
     ):
-        clear_auth()
+        clear_session()
         return None
 
     return user
 
 
-def require_page_access(user, page):
+def can_access_page(user, page):
+    role = user.get("role")
+
     return page in ROLE_PAGES.get(
-        user.get("role"), []
+        role, []
     )
 
 
-# =========================================================
-# Login page
-# =========================================================
+# ============================================================
+# 11. Main application
+# ============================================================
 
 st.title("⚖️ 醫療器材法規符合性輔助系統")
+
 st.caption(
     "Medical Device Regulatory Compliance "
     f"Assistance System | v{SYSTEM_VERSION}"
 )
 
 try:
-    user = current_user()
-except requests.RequestException:
+    current_user = get_current_user()
+except DatabaseError as exc:
     st.error(
-        "無法連線至 Supabase。"
-        "請檢查資料庫或 Secrets 設定。"
+        "無法驗證目前使用者："
+        + str(exc)
     )
     st.stop()
 
 
-if user is None:
+# ============================================================
+# 12. Login UI
+# ============================================================
+
+if current_user is None:
     st.subheader("🔐 使用者登入")
 
     st.info(
         "請使用系統管理員核發的帳號登入。"
     )
 
-    with st.form("login_form", clear_on_submit=False):
+    if st.session_state.last_event:
+        st.warning(
+            st.session_state.last_event
+        )
+        st.session_state.last_event = ""
+
+    with st.form("login_form"):
         username = st.text_input(
             "Username",
             placeholder="輸入帳號",
@@ -369,8 +557,9 @@ if user is None:
 
     if submitted:
         try:
-            success, message = login(
-                username, password
+            success, message = login_user(
+                username,
+                password,
             )
 
             if success:
@@ -378,30 +567,47 @@ if user is None:
             else:
                 st.error(message)
 
-        except requests.RequestException:
+        except DatabaseError as exc:
             st.error(
-                "登入服務暫時無法連線。"
-                "請檢查 Supabase 連線。"
+                "登入或稽核紀錄寫入失敗。"
+            )
+            st.code(str(exc))
+            st.info(
+                "請檢查 Supabase audit_logs "
+                "的 INSERT / SELECT 權限。"
             )
 
+    st.divider()
+
     st.caption(
-        "本系統僅供法規符合性初步輔助，"
-        "不代表主管機關正式判定。"
+        "本系統僅提供法規符合性初步輔助，"
+        "不代表 TFDA 正式審查或許可。"
     )
+
     st.stop()
 
 
-# =========================================================
-# Authenticated application
-# =========================================================
+# ============================================================
+# 13. Sidebar and role-based navigation
+# ============================================================
 
-role = user["role"]
+role = current_user["role"]
+username = current_user["username"]
+
 allowed_pages = ROLE_PAGES[role]
 
 with st.sidebar:
     st.header("系統導覽")
-    st.write(f"使用者：{user['username']}")
-    st.write(f"角色：{ROLE_NAMES[role]}")
+
+    st.write(
+        f"使用者：**{username}**"
+    )
+
+    st.write(
+        f"角色：**{ROLE_NAMES[role]}**"
+    )
+
+    st.divider()
 
     selected_page = st.radio(
         "選擇頁面",
@@ -414,36 +620,49 @@ with st.sidebar:
         "登出 Logout",
         use_container_width=True,
     ):
+        logout_user()
+
+
+# ============================================================
+# 14. Server-side page permission
+# ============================================================
+
+if not can_access_page(
+    current_user,
+    selected_page,
+):
+    try:
         write_audit(
-            "LOGOUT",
-            actor_id=user["user_id"],
+            action="ACCESS_DENIED",
+            actor_id=current_user["user_id"],
+            details={
+                "page": selected_page,
+            },
         )
-        clear_auth()
-        st.rerun()
+    except DatabaseError:
+        pass
 
-
-# Access must be enforced beyond menu visibility.
-if not require_page_access(user, selected_page):
-    write_audit(
-        "ACCESS_DENIED",
-        actor_id=user["user_id"],
-        details={"page": selected_page},
-    )
     st.error("權限不足。")
     st.stop()
 
+
+# ============================================================
+# 15. Dashboard
+# ============================================================
 
 st.subheader(selected_page)
 st.write(PAGE_DESCRIPTIONS[selected_page])
 
 if selected_page == "Dashboard":
-    st.success("登入成功，角色驗證完成。")
+    st.success(
+        "登入成功，角色驗證完成。"
+    )
 
     col1, col2, col3 = st.columns(3)
 
     col1.metric(
-        "登入帳號",
-        user["username"],
+        "使用者",
+        username,
     )
 
     col2.metric(
@@ -454,50 +673,113 @@ if selected_page == "Dashboard":
     remaining = max(
         0,
         int(
-            SESSION_SECONDS
-            - (time.time() - st.session_state.auth_started)
+            SESSION_TIMEOUT
+            - (
+                time.time()
+                - st.session_state.login_time
+            )
         ),
     )
 
     col3.metric(
-        "剩餘登入時間",
+        "工作階段剩餘時間",
         f"{remaining // 60} 分鐘",
     )
 
-    st.write("**目前可使用的頁面：**")
+    st.markdown("### 可使用頁面")
 
     for page in allowed_pages:
         st.write(f"• {page}")
 
     st.info(
-        "目前完成登入、角色讀取及基本存取控制。"
-        "其他業務功能仍在建置中。"
+        "目前已完成登入、基本角色權限與稽核紀錄。"
+        "其餘功能將於後續版本逐步建置。"
     )
+
+
+# ============================================================
+# 16. Audit Log page (read-only preview)
+# ============================================================
+
+elif selected_page == "Audit Log":
+    st.info(
+        "此頁為目前角色可存取的"
+        "稽核紀錄檢視功能。"
+    )
+
+    if role not in (
+        "system_admin",
+        "auditor",
+    ):
+        st.error("沒有檢視權限。")
+        st.stop()
+
+    if st.button("重新整理紀錄"):
+        st.rerun()
+
+    try:
+        logs = database_request(
+            "GET",
+            "audit_logs",
+            params={
+                "select": (
+                    "created_at,action,"
+                    "actor_id,system_version,details"
+                ),
+                "order": "created_at.desc",
+                "limit": "30",
+            },
+        )
+
+        if logs:
+            st.dataframe(
+                logs,
+                use_container_width=True,
+                hide_index=True,
+            )
+        else:
+            st.warning(
+                "目前沒有稽核紀錄。"
+            )
+
+    except DatabaseError as exc:
+        st.error("讀取稽核紀錄失敗。")
+        st.code(str(exc))
+
+
+# ============================================================
+# 17. Other pages: not implemented yet
+# ============================================================
 
 else:
     st.warning(
-        "此頁面目前為功能預留區，"
-        "尚未開放正式業務操作。"
+        "此頁面尚未完成正式功能。"
     )
 
     st.write(
-        "下一階段將依系統規格逐步實作："
+        "目前僅開放登入驗證及"
+        "角色導覽測試。"
     )
 
-    st.write(
-        PAGE_DESCRIPTIONS[selected_page]
+    st.info(
+        "後續將依 SYSTEM_SPEC.md "
+        "逐步加入正式功能與權限檢查。"
     )
 
-    st.caption(
-        "未經測試與驗收前，不提供新增、"
-        "修改、刪除或核准操作。"
-    )
 
+# ============================================================
+# 18. Footer
+# ============================================================
 
 st.divider()
 
 st.caption(
-    "本系統僅供醫療器材法規符合性之初步輔助。"
-    "分析內容須由具資格人員確認，"
-    "不得視為 TFDA 正式審查或許可。"
+    "醫療器材法規符合性輔助系統 "
+    f"| System Version {SYSTEM_VERSION}"
+)
+
+st.caption(
+    "系統結果僅供初步分析，"
+    "須經具資格人員確認。"
+    "不得視為主管機關正式判定。"
 )
