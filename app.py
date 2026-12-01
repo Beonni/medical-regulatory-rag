@@ -8,7 +8,7 @@ from urllib.parse import urlparse
 import requests
 import streamlit as st
 
-VERSION = '0.5.0'
+VERSION = '0.6.0'
 SESSION_TIMEOUT = 1800
 MAX_ATTEMPTS = 5
 LOCK_SECONDS = 300
@@ -39,7 +39,8 @@ class DBError(Exception):
 def request_db(method, path, params=None, data=None):
     allowed = {'app_users','audit_logs','product_cases','regulatory_sources','regulatory_reviews',
                'rpc/submit_regulatory_source','rpc/review_regulatory_source',
-               'preliminary_analyses','analysis_citations'}
+               'preliminary_analyses','analysis_citations','analysis_reviews',
+               'rpc/review_preliminary_analysis'}
     if path not in allowed or method not in ('GET','POST'):
         raise DBError('Endpoint not allowed')
     headers = {'apikey':KEY,'Content-Type':'application/json','Accept':'application/json'}
@@ -351,6 +352,52 @@ def my_analyses(user, case_id):
         'case_id':f'eq.{case_id}', 'created_by':f"eq.{user['user_id']}",
         'order':'created_at.desc','limit':'30'}) or []
 
+# =====================================================
+# Human Review v0.6 - preliminary analysis decisions
+# =====================================================
+
+def pending_preliminary_analyses(user):
+    require_role(user, {'regulatory_reviewer'})
+    return request_db('GET', 'preliminary_analyses', params={
+        'select': 'analysis_id,case_id,created_by,result_status,analysis_method,rationale,missing_information,recommended_documents,followup_questions,knowledge_version,review_status,created_at',
+        'review_status': 'eq.PENDING_REVIEW',
+        'order': 'created_at.asc',
+        'limit': '100',
+    }) or []
+
+
+def reviewer_case_details(user, case_id):
+    require_role(user, {'regulatory_reviewer'})
+    return single('product_cases', {
+        'select': 'case_id,product_name,intended_use,target_users,use_environment,input_data,ai_function,output_description,affects_clinical_decision,deployment_mode,target_market',
+        'case_id': f'eq.{case_id}', 'limit': '1'
+    })
+
+
+def analysis_citations_for_review(user, analysis_id):
+    require_role(user, {'regulatory_reviewer'})
+    return request_db('GET', 'analysis_citations', params={
+        'select': 'source_id_snapshot,version_snapshot,section_ref_snapshot,excerpt_snapshot,source_url_snapshot',
+        'analysis_id': f'eq.{analysis_id}', 'limit': '100'
+    }) or []
+
+
+def review_preliminary(user, analysis, decision, notes):
+    require_role(user, {'regulatory_reviewer'})
+    if analysis['created_by'] == user['user_id']:
+        raise PermissionError('Cannot review own analysis')
+    if decision not in ('REVIEWED', 'REJECTED') or not notes.strip():
+        raise ValueError('Decision and notes are required')
+    if len(notes.strip()) > 2000:
+        raise ValueError('Review notes are too long')
+    # The DB RPC performs status change, review insert and audit atomically.
+    return request_db('POST', 'rpc/review_preliminary_analysis', data={
+        'p_analysis_id': analysis['analysis_id'],
+        'p_reviewer_id': user['user_id'],
+        'p_decision': decision,
+        'p_notes': notes.strip(),
+    })
+
 st.title('⚖️ 醫療器材法規符合性輔助系統')
 st.caption(f'Medical Device Regulatory Compliance Assistance System | v{VERSION}')
 
@@ -516,36 +563,97 @@ elif page=='Knowledge Base':
 elif page=='Human Review':
     require_role(user,{'regulatory_reviewer'})
     st.subheader('✅ 法規人工審核')
-    st.info('本頁只審核來源資料，不代表 TFDA 正式審查。')
-    try:
-        pending=pending_sources(user)
-        if not pending:
-            st.info('目前沒有 PENDING 的來源。')
-        else:
-            selected=st.selectbox('待審來源',range(len(pending)),
-                format_func=lambda i:f"{pending[i]['source_id']} | {pending[i]['title']} | {pending[i]['version']}")
-            item=pending[selected]
-            st.write('文件：',item['title'])
-            st.write('段落：',item['section_ref'])
-            st.write('發布機關：',item['issuer'])
-            st.write('來源網址：',item.get('source_url') or '未提供')
-            st.write('生效日期：',item.get('effective_at') or '未提供')
-            st.text_area('待審原文',value=item['content_text'],height=180,disabled=True)
-            with st.form('review_form'):
-                decision=st.radio('審核決定',['REJECTED','APPROVED'],horizontal=True)
-                notes=st.text_area('審查理由 *',max_chars=2000)
-                decided=st.form_submit_button('確認審查',use_container_width=True)
-            if decided:
-                if not notes.strip():
-                    st.error('審查理由不可空白。')
+    tab_sources, tab_analyses = st.tabs(['法規來源審核', '分析結果覆核'])
+    with tab_sources:
+        st.info('本頁只審核來源資料，不代表 TFDA 正式審查。')
+        try:
+            pending=pending_sources(user)
+            if not pending:
+                st.info('目前沒有 PENDING 的來源。')
+            else:
+                selected=st.selectbox('待審來源',range(len(pending)),
+                    format_func=lambda i:f"{pending[i]['source_id']} | {pending[i]['title']} | {pending[i]['version']}")
+                item=pending[selected]
+                st.write('文件：',item['title'])
+                st.write('段落：',item['section_ref'])
+                st.write('發布機關：',item['issuer'])
+                st.write('來源網址：',item.get('source_url') or '未提供')
+                st.write('生效日期：',item.get('effective_at') or '未提供')
+                st.text_area('待審原文',value=item['content_text'],height=180,disabled=True)
+                with st.form('review_form'):
+                    decision=st.radio('審核決定',['REJECTED','APPROVED'],horizontal=True)
+                    notes=st.text_area('審查理由 *',max_chars=2000)
+                    decided=st.form_submit_button('確認審查',use_container_width=True)
+                if decided:
+                    if not notes.strip():
+                        st.error('審查理由不可空白。')
+                    else:
+                        try:
+                            result=review_source(user,item,decision,notes)
+                            st.success(f'審核完成：{result}；已寫入歷史與 Audit Log。')
+                        except (DBError,ValueError,PermissionError) as e:
+                            st.error(f'審核失敗：{e}')
+        except DBError as e:
+            st.error(f'讀取待審資料失敗：{e}')
+
+    with tab_analyses:
+        st.info('此處僅為內部結果覆核。REVIEWED 不代表 TFDA 認可或產品取得許可。')
+        try:
+            waiting = pending_preliminary_analyses(user)
+            if not waiting:
+                st.info('目前沒有 PENDING_REVIEW 的分析。')
+            else:
+                idx = st.selectbox(
+                    '待審分析', range(len(waiting)),
+                    format_func=lambda i: (
+                        f"{waiting[i]['created_at']} | {waiting[i]['result_status']} | "
+                        f"{waiting[i]['analysis_id']}"
+                    ),
+                    key='pending_analysis_selector'
+                )
+                analysis = waiting[idx]
+                case = reviewer_case_details(user, analysis['case_id'])
+                citations = analysis_citations_for_review(user, analysis['analysis_id'])
+                st.write('**分析 ID：**', analysis['analysis_id'])
+                st.write('**初步狀態：**', analysis['result_status'])
+                st.write('**分析方式：**', analysis['analysis_method'])
+                st.write('**知識版本：**', analysis['knowledge_version'])
+                if case:
+                    st.write('**產品名稱：**', case['product_name'])
+                    st.write('**預期用途：**', case['intended_use'])
+                    with st.expander('檢視產品詳細資訊'):
+                        st.json(case)
                 else:
-                    try:
-                        result=review_source(user,item,decision,notes)
-                        st.success(f'審核完成：{result}；已寫入歷史與 Audit Log。')
-                    except (DBError,ValueError,PermissionError) as e:
-                        st.error(f'審核失敗：{e}')
-    except DBError as e:
-        st.error(f'讀取待審資料失敗：{e}')
+                    st.warning('無法讀取相關產品案件；請勿進行覆核。')
+                st.write('**分析理由：**', analysis['rationale'])
+                st.write('**缺漏資訊：**', analysis['missing_information'])
+                st.write('**建議文件：**', analysis['recommended_documents'])
+                st.write('**待確認事項：**', analysis['followup_questions'])
+                if citations:
+                    st.write('**引用來源快照：**')
+                    for cite in citations:
+                        with st.expander(f"{cite['source_id_snapshot']} | {cite['version_snapshot']} | {cite['section_ref_snapshot']}"):
+                            st.write('摘錄：', cite['excerpt_snapshot'])
+                            st.write('網址：', cite.get('source_url_snapshot') or '未提供')
+                else:
+                    st.warning('此分析沒有法規引用。DEMO 情境不應用於法律適用性結論。')
+                if case:
+                    with st.form('analysis_review_form'):
+                        decision = st.radio('覆核決定', ['REJECTED', 'REVIEWED'], horizontal=True)
+                        notes = st.text_area('覆核理由 *', max_chars=2000)
+                        confirmed = st.form_submit_button('確認分析覆核', use_container_width=True)
+                    if confirmed:
+                        if not notes.strip():
+                            st.error('覆核理由不可為空。')
+                        else:
+                            try:
+                                result = review_preliminary(user, analysis, decision, notes)
+                                st.success(f'分析覆核完成：{result}；已儲存覆核歷史與 Audit Log。')
+                                st.info('可至 Supabase 檢查 analysis_reviews、preliminary_analyses 與 audit_logs。')
+                            except (DBError, ValueError, PermissionError) as exc:
+                                st.error(f'分析覆核失敗：{exc}')
+        except DBError as exc:
+            st.error(f'讀取待審分析失敗：{exc}')
 
 elif page=='Regulatory Search':
     require_role(user,{'analyst','knowledge_manager','regulatory_reviewer'})
