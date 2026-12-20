@@ -8,7 +8,7 @@ from urllib.parse import urlparse
 import requests
 import streamlit as st
 
-VERSION = '0.8.0'
+VERSION = '0.8.1'
 SESSION_TIMEOUT = 1800
 MAX_ATTEMPTS = 5
 LOCK_SECONDS = 300
@@ -564,14 +564,28 @@ def answer_with_gemini(question, docs):
         }]}],
         'generationConfig': {'temperature': 0.1, 'maxOutputTokens': 1100},
     }
-    try:
-        response = requests.post(
-            endpoint,
-            headers={'x-goog-api-key': api_key, 'Content-Type': 'application/json'},
-            json=payload, timeout=45
-        )
-    except requests.RequestException as e:
-        raise DBError('無法連線 Gemini API。請稍後再試。') from e
+    # Google can transiently return 503 when the model is overloaded.
+    # Retry only transient 5xx errors, never auth/quota errors. Keep the key private.
+    response = None
+    for attempt in range(3):
+        try:
+            response = requests.post(
+                endpoint,
+                headers={'x-goog-api-key': api_key, 'Content-Type': 'application/json'},
+                json=payload, timeout=45
+            )
+        except (requests.Timeout, requests.ConnectionError) as e:
+            if attempt == 2:
+                raise DBError('Gemini 連線逾時或網路異常，已自動重試 2 次；請稍後再試。') from e
+            time.sleep(2 ** attempt)
+            continue
+        except requests.RequestException as e:
+            raise DBError('無法連線 Gemini API。請稍後再試。') from e
+
+        if response.status_code in (500, 502, 503, 504) and attempt < 2:
+            time.sleep(2 ** attempt)
+            continue
+        break
     if not response.ok:
         status = response.status_code
         if status in (401, 403):
@@ -580,6 +594,8 @@ def answer_with_gemini(question, docs):
             raise DBError(f'Gemini HTTP 404：模型 {model} 目前無法使用；請在 Secrets 設定可用的 GEMINI_MODEL。')
         if status == 429:
             raise DBError('Gemini HTTP 429：目前已達 API 呼叫額度，請稍後再試。')
+        if status in (500, 502, 503, 504):
+            raise DBError(f'Gemini API HTTP {status}：已自動重試 2 次，服務仍暫時無法使用。請稍後再試。')
         raise DBError(f'Gemini API HTTP {status}：暫時無法產生回答。')
     try:
         result = response.json()
